@@ -1485,6 +1485,20 @@
       "when": 1796024356897,
       "tag": "0211_shared_memory_size",
       "breakpoints": true
+    },
+    {
+      "idx": 212,
+      "version": "7",
+      "when": 1796055664689,
+      "tag": "0212_fine_gideon",
+      "breakpoints": true
+    },
+    {
+      "idx": 213,
+      "version": "7",
+      "when": 1796111724040,
+      "tag": "0213_swarm_log_driver",
+      "breakpoints": true
     }
   ]
 }
