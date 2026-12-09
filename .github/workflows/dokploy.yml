@@ -60,11 +60,6 @@ jobs:
             type=raw,value=canary,enable=${{ github.ref == 'refs/heads/canary' }}
             type=raw,value=feature,enable=${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/canary' }}
 
-      - name: Prepare env file
-        run: |
-          cp apps/dokploy/.env.production.example .env.production
-          cp apps/dokploy/.env.production.example apps/dokploy/.env.production
-
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
