@@ -1,0 +1,34 @@
+name: Deploy a Docker image with Dokploy
+description: Deploy a digest to an application or submit a pull request preview on a compatible Dokploy instance
+inputs:
+  url:
+    required: true
+    description: HTTPS origin of the Dokploy panel
+  api-key:
+    required: true
+    description: Dokploy API key scoped to this service
+  application-id:
+    required: true
+    description: Docker application ID
+  image:
+    required: true
+    description: Full image reference with SHA-256 digest
+  target:
+    required: true
+    description: Explicitly select production or preview
+  request-id:
+    description: Optional production idempotency key (defaults to repository ID, run ID, attempt and job)
+  pull-request:
+    description: Required preview pull request number
+  title:
+    description: Optional release or preview title
+outputs:
+  deployment-id:
+    description: Production deployment ID
+  preview-id:
+    description: Preview deployment ID
+  url:
+    description: Preview URL if assigned
+runs:
+  using: node24
+  main: index.mjs

@@ -58,7 +58,8 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=${{ steps.image_version.outputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=canary,enable=${{ github.ref == 'refs/heads/canary' }}
-            type=raw,value=feature,enable=${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/canary' }}
+            type=raw,value=sha-${{ github.sha }},enable=${{ startsWith(github.ref, 'refs/heads/build/') }}
+            type=raw,value=feature,enable=${{ !startsWith(github.ref, 'refs/heads/build/') && github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/canary' }}
 
       - name: Build and push
         uses: docker/build-push-action@v7
@@ -114,6 +115,9 @@ jobs:
 
           else
             TAG="feature"
+            if [[ "$GITHUB_REF" == refs/heads/build/* ]]; then
+              TAG="sha-$GITHUB_SHA"
+            fi
             docker buildx imagetools create -t "${IMAGE_NAME}:${TAG}" \
               "${IMAGE_NAME}:${TAG}-amd64" \
               "${IMAGE_NAME}:${TAG}-arm64"
