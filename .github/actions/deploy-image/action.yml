@@ -20,6 +20,10 @@ inputs:
     description: Optional production idempotency key (defaults to repository ID, run ID, attempt and job)
   pull-request:
     description: Required preview pull request number
+  branch:
+    description: Optional preview branch, defaults to the matching pull request head ref
+  pull-request-url:
+    description: Optional HTTPS preview pull request URL, defaults to the matching GitHub event
   title:
     description: Optional release or preview title
 outputs:

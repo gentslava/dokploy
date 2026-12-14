@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const env = process.env;
@@ -44,11 +44,41 @@ async function run() {
 		const pullRequestNumber = input("pull-request");
 		if (!/^[1-9]\d*$/.test(pullRequestNumber))
 			throw new Error("Preview requires a pull request number");
+		let branch = input("branch") || undefined;
+		let pullRequestURL = input("pull-request-url") || undefined;
+		if (
+			env.GITHUB_EVENT_PATH &&
+			env.GITHUB_REPOSITORY &&
+			(!branch || !pullRequestURL)
+		) {
+			const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+			const pr = event.pull_request;
+			const repository = env.GITHUB_REPOSITORY.toLowerCase();
+			if (
+				String(pr?.number) === pullRequestNumber &&
+				event.repository?.full_name?.toLowerCase() === repository &&
+				pr.base?.repo?.full_name?.toLowerCase() === repository
+			) {
+				branch ||= pr.head?.ref;
+				const expected =
+					(env.GITHUB_SERVER_URL || "https://github.com") +
+					"/" +
+					env.GITHUB_REPOSITORY +
+					"/pull/" +
+					pullRequestNumber;
+				if (pr.html_url?.toLowerCase() === expected.toLowerCase())
+					pullRequestURL ||= pr.html_url;
+			}
+		}
+		if (pullRequestURL && new URL(pullRequestURL).protocol !== "https:")
+			throw new Error("Expected an HTTPS pull request URL");
 		const preview = await api("previewDeployment.deployFromImage", {
 			applicationId,
 			dockerImage,
 			pullRequestNumber,
 			pullRequestTitle: title,
+			branch,
+			pullRequestURL,
 		});
 		output("preview-id", preview.previewDeploymentId);
 		if (preview.url) output("url", preview.url);
