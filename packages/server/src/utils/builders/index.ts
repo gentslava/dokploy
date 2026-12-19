@@ -56,6 +56,7 @@ const assertSafeBuildFields = (application: ApplicationNested) => {
 		buildPath: application.buildPath,
 		gitlabBuildPath: application.gitlabBuildPath,
 		giteaBuildPath: application.giteaBuildPath,
+		azureDevopsBuildPath: application.azureDevopsBuildPath,
 		bitbucketBuildPath: application.bitbucketBuildPath,
 		customGitBuildPath: application.customGitBuildPath,
 		dropBuildPath: application.dropBuildPath,
