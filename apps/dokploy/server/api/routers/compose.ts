@@ -43,6 +43,7 @@ import {
 	checkEnvironmentAccess,
 	checkPermission,
 	checkServiceAccess,
+	checkServiceCreationAccess,
 	checkServicePermissionAndAccess,
 	findMemberByUserId,
 	getDomainRestriction,
@@ -104,7 +105,7 @@ export const composeRouter = createTRPCRouter({
 				const environment = await findEnvironmentById(input.environmentId);
 				const project = await findProjectById(environment.projectId);
 
-				await checkServiceAccess(ctx, project.projectId, "create");
+				await checkServiceCreationAccess(ctx, environment);
 
 				const webServerSettings = await getWebServerSettings();
 				if (
@@ -357,10 +358,11 @@ export const composeRouter = createTRPCRouter({
 			});
 			const compose = await findComposeById(input.composeId);
 			const container = await getComposeContainer(compose, input.serviceName);
-			const mounts = container?.Mounts.filter(
-				(mount) => mount.Type === "volume" && mount.Source !== "",
+			return (
+				container?.Mounts.filter(
+					(mount) => mount.Type === "volume" && mount.Source !== "",
+				) ?? []
 			);
-			return mounts;
 		}),
 	fetchSourceType: protectedProcedure
 		.input(apiFindCompose)
@@ -613,7 +615,7 @@ export const composeRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			const environment = await findEnvironmentById(input.environmentId);
 
-			await checkServiceAccess(ctx, environment.projectId, "create");
+			await checkServiceCreationAccess(ctx, environment);
 
 			const webServerSettings = await getWebServerSettings();
 			if (
