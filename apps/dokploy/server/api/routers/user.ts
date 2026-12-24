@@ -40,6 +40,8 @@ import {
 	ssoProvider,
 	user,
 } from "@dokploy/server/db/schema";
+import { apiKeyAccessSchema } from "@dokploy/server/lib/api-key-access";
+import { assertCanGrantApiKeyAccess } from "@dokploy/server/services/api-key-access";
 import {
 	checkPermission,
 	hasPermission,
@@ -58,7 +60,7 @@ import {
 } from "@dokploy/server/services/sign-in-requirement";
 import { TRPCError } from "@trpc/server";
 import * as bcrypt from "bcrypt";
-import { and, asc, desc, eq, gt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, ilike, ne } from "drizzle-orm";
 import { z } from "zod";
 import { apiKeyNameSchema } from "@/lib/api-keys";
 import { audit } from "@/server/api/utils/audit";
@@ -80,6 +82,7 @@ const apiCreateApiKey = z.object({
 	metadata: z.object({
 		organizationId: z.string(),
 	}),
+	access: apiKeyAccessSchema.optional(),
 	// Rate limiting
 	rateLimitEnabled: z.boolean().optional(),
 	rateLimitTimeWindow: z.number().optional(),
@@ -140,7 +143,17 @@ export const userRouter = createTRPCRouter({
 		return await db.query.member.findMany({
 			where: eq(member.organizationId, ctx.session.activeOrganizationId),
 			with: {
-				user: true,
+				user: {
+					columns: {
+						id: true,
+						firstName: true,
+						lastName: true,
+						email: true,
+						image: true,
+						banned: true,
+						twoFactorEnabled: true,
+					},
+				},
 			},
 			orderBy: [asc(member.createdAt)],
 		});
@@ -158,7 +171,15 @@ export const userRouter = createTRPCRouter({
 					eq(member.organizationId, ctx.session?.activeOrganizationId || ""),
 				),
 				with: {
-					user: true,
+					user: {
+						columns: {
+							id: true,
+							firstName: true,
+							lastName: true,
+							email: true,
+							image: true,
+						},
+					},
 				},
 			});
 
@@ -209,6 +230,11 @@ export const userRouter = createTRPCRouter({
 				eq(member.userId, ctx.user.id),
 				eq(member.organizationId, ctx.session?.activeOrganizationId || ""),
 			),
+			columns: {
+				accessedProjects: false,
+				accessedEnvironments: false,
+				accessedServices: false,
+			},
 			with: {
 				user: {
 					columns: {
@@ -234,6 +260,7 @@ export const userRouter = createTRPCRouter({
 								enabled: true,
 								expiresAt: true,
 								createdAt: true,
+								access: true,
 							},
 						},
 					},
@@ -306,6 +333,32 @@ export const userRouter = createTRPCRouter({
 	haveRootAccess: protectedProcedure.query(async ({ ctx }) => {
 		return hasRootAccess(ctx);
 	}),
+	listImpersonatableUsers: protectedProcedure
+		.input(z.object({ search: z.string().trim().max(255).default("") }))
+		.query(async ({ ctx, input }) => {
+			if (
+				!IS_CLOUD ||
+				!getRootAdminIds().includes(ctx.user.id) ||
+				ctx.session.impersonatedBy ||
+				ctx.req?.headers?.["x-api-key"]
+			) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only the root account can list users to impersonate",
+				});
+			}
+
+			return db.query.user.findMany({
+				where: and(
+					eq(user.allowImpersonation, true),
+					ne(user.id, ctx.user.id),
+					ilike(user.email, `%${input.search.replace(/[\\%_]/g, "\\$&")}%`),
+				),
+				columns: { id: true, firstName: true, lastName: true, email: true },
+				orderBy: asc(user.email),
+				limit: 30,
+			});
+		}),
 	getBackups: adminProcedure.query(async ({ ctx }) => {
 		try {
 			const memberResult = await db.query.member.findFirst({
@@ -836,6 +889,9 @@ export const userRouter = createTRPCRouter({
 						code: "FORBIDDEN",
 						message: "You are not a member of this organization",
 					});
+				}
+				if (input.access) {
+					await assertCanGrantApiKeyAccess(userMember, input.access);
 				}
 			}
 

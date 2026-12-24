@@ -9,11 +9,12 @@ import {
 	previewDeployments,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { quote } from "shell-quote";
 import type { z } from "zod";
 import { generatePassword } from "../templates";
 import { removeDirectoryCode } from "../utils/filesystem/directory";
-import { authGithub } from "../utils/providers/github";
+import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
 import { getRemoteDocker } from "../utils/servers/remote-docker";
 import { removeTraefikConfig } from "../utils/traefik/application";
 import { manageDomain, removeDomain } from "../utils/traefik/domain";
@@ -21,7 +22,7 @@ import { removeForwardAuthMiddleware } from "../utils/traefik/forward-auth";
 import { findApplicationById } from "./application";
 import { removeDeploymentsByPreviewDeploymentId } from "./deployment";
 import { createDomain, findDomainById, updateDomainById } from "./domain";
-import { findGithubById, getIssueComment } from "./github";
+import { commentPreviewStatus } from "./github";
 import { getWebServerSettings } from "./web-server-settings";
 
 export type PreviewDeployment = typeof previewDeployments.$inferSelect;
@@ -70,6 +71,24 @@ export const withPreviewDeploymentLock = <T>(
 			return run(tx);
 		}
 	});
+
+const removePreviewVolumes = async (
+	appName: string,
+	serverId: string | null,
+) => {
+	// Swarm stops the containers after the service is gone, and a volume can't be removed while one still uses it.
+	const command = `
+		for i in $(seq 1 20); do
+			volumes=$(docker volume ls -q --filter name=${quote([`^${appName}-`])});
+			[ -z "$volumes" ] && exit 0;
+			docker volume rm $volumes >/dev/null 2>&1 && exit 0;
+			sleep 3;
+		done;
+		echo "Volumes still in use: $volumes" >&2;
+		exit 1;
+	`;
+	await (serverId ? execAsyncRemote(serverId, command) : execAsync(command));
+};
 
 export const removePreviewDeployment = async (previewDeploymentId: string) => {
 	try {
@@ -140,6 +159,9 @@ export const removePreviewDeployment = async (previewDeploymentId: string) => {
 				console.error(error);
 			}
 		}
+		removePreviewVolumes(preview.appName, application.serverId).catch(
+			console.error,
+		);
 		return preview;
 	} catch (error) {
 		const message =
@@ -152,7 +174,6 @@ export const removePreviewDeployment = async (previewDeploymentId: string) => {
 		});
 	}
 };
-// testing-tesoitnmg-ddq0ul-preview-ihl44o
 export const updatePreviewDeployment = async (
 	previewDeploymentId: string,
 	previewDeploymentData: Partial<PreviewDeployment>,
@@ -184,23 +205,128 @@ export const findPreviewDeploymentsByApplicationId = async (
 	return deploymentsList;
 };
 
+const previewBeingCreated = () =>
+	new TRPCError({
+		code: "CONFLICT",
+		message: "This preview is already being created",
+	});
+
 export const createPreviewDeployment = async (
-	schema: z.infer<typeof apiCreatePreviewDeployment>,
+	input: Pick<
+		typeof previewDeployments.$inferInsert,
+		| "applicationId"
+		| "branch"
+		| "imageTag"
+		| "pullRequestId"
+		| "pullRequestNumber"
+		| "pullRequestTitle"
+		| "pullRequestURL"
+	>,
 ) => {
-	const { previewDeployment } = await insertPreviewDeployment(schema, db, true);
-	return previewDeployment;
+	const application = await findApplicationById(input.applicationId);
+	// Swarm service names and DNS labels stop at 63 characters, and sslip.io domains append the server IP.
+	const appName = `preview-${application.appName.slice(0, 32)}-${generatePassword(6)}`;
+
+	const org = await db.query.organization.findFirst({
+		where: eq(organization.id, application.environment.project.organizationId),
+	});
+	const generateDomain = await generateWildcardDomain(
+		application.previewWildcard || "*.sslip.io",
+		appName,
+		application.server?.ipAddress || "",
+		org?.ownerId || "",
+	);
+
+	const previewDeployment = await db.transaction(async (tx) => {
+		// Locking the application keeps simultaneous requests from all passing the limit check.
+		await tx
+			.select({ id: applications.applicationId })
+			.from(applications)
+			.where(eq(applications.applicationId, input.applicationId))
+			.for("no key update");
+		const limit = application.previewLimit ?? 3;
+		const total = await tx.$count(
+			previewDeployments,
+			eq(previewDeployments.applicationId, input.applicationId),
+		);
+		if (total >= limit) {
+			throw new TRPCError({
+				code: "PRECONDITION_FAILED",
+				message: `This application reached its limit of ${limit} previews`,
+			});
+		}
+		const [created] = await tx
+			.insert(previewDeployments)
+			.values({ ...input, appName })
+			.onConflictDoNothing()
+			.returning();
+		return created;
+	});
+
+	if (!previewDeployment) throw previewBeingCreated();
+
+	try {
+		const newDomain = await createDomain({
+			host: generateDomain,
+			path: application.previewPath,
+			port: application.previewPort,
+			https: application.previewHttps,
+			certificateType: application.previewCertificateType,
+			customCertResolver: application.previewCustomCertResolver,
+			domainType: "preview",
+			previewDeploymentId: previewDeployment.previewDeploymentId,
+			forwardAuthEnabled: application.previewForwardAuthEnabled,
+		});
+
+		application.appName = appName;
+		await manageDomain(application, newDomain);
+
+		await db
+			.update(previewDeployments)
+			.set({
+				domainId: newDomain.domainId,
+			})
+			.where(
+				eq(
+					previewDeployments.previewDeploymentId,
+					previewDeployment.previewDeploymentId,
+				),
+			);
+
+		await reconcilePreviewForwardAuth(application, newDomain);
+
+		const preview = { ...previewDeployment, domain: newDomain };
+		await commentPreviewStatus(application, preview, "initializing");
+		return preview;
+	} catch (error) {
+		await removePreviewDeployment(previewDeployment.previewDeploymentId).catch(
+			(cleanupError) =>
+				console.error(
+					"Failed to clean up partial preview deployment:",
+					cleanupError,
+				),
+		);
+		throw error;
+	}
 };
 
 // Image previews write through their transaction's executor and configure
-// Traefik after commit. Webhook previews configure Traefik before linking
-// the domain, so a failed write can be reported on the pull request.
+// Traefik after commit, so a transaction never needs a second pooled connection.
 const insertPreviewDeployment = async (
-	schema: z.infer<typeof apiCreatePreviewDeployment>,
+	schema: Pick<
+		typeof previewDeployments.$inferInsert,
+		| "applicationId"
+		| "branch"
+		| "dockerImage"
+		| "pullRequestId"
+		| "pullRequestNumber"
+		| "pullRequestTitle"
+		| "pullRequestURL"
+	>,
 	executor: DbExecutor,
-	configureRouting = false,
 ) => {
 	const application = await findApplicationById(schema.applicationId, executor);
-	const appName = `preview-${application.appName}-${generatePassword(6)}`;
+	const appName = `preview-${application.appName.slice(0, 32)}-${generatePassword(6)}`;
 
 	const org = await executor.query.organization.findFirst({
 		where: eq(organization.id, application.environment.project.organizationId),
@@ -213,103 +339,53 @@ const insertPreviewDeployment = async (
 		executor,
 	);
 
-	// Image previews are created through the API, not by a GitHub webhook; the
-	// deploy step comments on the pull request if a GitHub provider is linked.
-	let pullRequestCommentId = "";
-	let reportCommentError: (() => Promise<unknown>) | undefined;
-	if (application.sourceType === "github") {
-		if (!application.githubId) {
-			throw new TRPCError({
-				code: "NOT_FOUND",
-				message: "Github Account not configured correctly",
-			});
-		}
+	const previewDeployment = await executor
+		.insert(previewDeployments)
+		.values({
+			...schema,
+			appName,
+			pullRequestCommentId: "",
+		})
+		.returning()
+		.then((value) => value[0]);
 
-		// `findApplicationById` redacts `githubPrivateKey` from the `github`
-		// relation, so the provider must be refetched to authenticate.
-		const githubProvider = await findGithubById(application.githubId);
-		const octokit = authGithub(githubProvider);
-
-		const previewUrl = `${application.previewHttps ? "https" : "http"}://${generateDomain}`;
-		const runningComment = getIssueComment(
-			application.name,
-			"initializing",
-			previewUrl,
-		);
-
-		const issue = await octokit.rest.issues.createComment({
-			owner: application?.owner || "",
-			repo: application?.repository || "",
-			issue_number: Number.parseInt(schema.pullRequestNumber),
-			body: `### Dokploy Preview Deployment\n\n${runningComment}`,
+	if (!previewDeployment) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "Error creating the preview deployment",
 		});
-		pullRequestCommentId = `${issue.data.id}`;
-		reportCommentError = () =>
-			octokit.rest.issues.updateComment({
-				owner: application.owner || "",
-				repo: application.repository || "",
-				comment_id: issue.data.id,
-				body: `### Dokploy Preview Deployment\n\n${getIssueComment(application.name, "error", previewUrl)}`,
-			});
 	}
 
-	try {
-		const previewDeployment = await executor
-			.insert(previewDeployments)
-			.values({
-				...schema,
-				appName: appName,
-				pullRequestCommentId,
-			})
-			.returning()
-			.then((value) => value[0]);
+	const newDomain = await createDomain(
+		{
+			host: generateDomain,
+			path: application.previewPath,
+			port: application.previewPort,
+			https: application.previewHttps,
+			certificateType: application.previewCertificateType,
+			customCertResolver: application.previewCustomCertResolver,
+			domainType: "preview",
+			previewDeploymentId: previewDeployment.previewDeploymentId,
+			forwardAuthEnabled: application.previewForwardAuthEnabled,
+		},
+		executor,
+	);
 
-		if (!previewDeployment) {
-			throw new TRPCError({
-				code: "BAD_REQUEST",
-				message: "Error creating the preview deployment",
-			});
-		}
+	application.appName = appName;
 
-		const newDomain = await createDomain(
-			{
-				host: generateDomain,
-				path: application.previewPath,
-				port: application.previewPort,
-				https: application.previewHttps,
-				certificateType: application.previewCertificateType,
-				customCertResolver: application.previewCustomCertResolver,
-				domainType: "preview",
-				previewDeploymentId: previewDeployment.previewDeploymentId,
-				forwardAuthEnabled: application.previewForwardAuthEnabled,
-			},
-			executor,
+	await executor
+		.update(previewDeployments)
+		.set({
+			domainId: newDomain.domainId,
+		})
+		.where(
+			eq(
+				previewDeployments.previewDeploymentId,
+				previewDeployment.previewDeploymentId,
+			),
 		);
 
-		application.appName = appName;
-		if (configureRouting) await manageDomain(application, newDomain);
-
-		await executor
-			.update(previewDeployments)
-			.set({
-				domainId: newDomain.domainId,
-			})
-			.where(
-				eq(
-					previewDeployments.previewDeploymentId,
-					previewDeployment.previewDeploymentId,
-				),
-			);
-
-		if (configureRouting)
-			await reconcilePreviewForwardAuth(application, newDomain);
-		return { application, previewDeployment, domain: newDomain };
-	} catch (error) {
-		await reportCommentError?.().catch((commentError) =>
-			console.error("Failed to update preview comment:", commentError),
-		);
-		throw error;
-	}
+	return { application, previewDeployment, domain: newDomain };
 };
 
 type InsertedPreviewDeployment = Awaited<
@@ -362,6 +438,60 @@ const reconcilePreviewForwardAuth = async (
 	}
 };
 
+export const assertPreviewSource = (
+	sourceType: typeof applications.$inferSelect.sourceType,
+	{
+		branch,
+		imageTag,
+		dockerImage,
+	}: Partial<Pick<PreviewDeployment, "branch" | "imageTag" | "dockerImage">>,
+) => {
+	const isDocker = sourceType === "docker";
+	if (sourceType === "drop") {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "Previews need a Git repository or a Docker image",
+		});
+	}
+	if (isDocker && dockerImage && !imageTag) {
+		return;
+	}
+	if (isDocker ? !imageTag || branch : !branch || imageTag || dockerImage) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: isDocker
+				? "This application uses a Docker image, its previews need a tag instead of a branch"
+				: "This application uses a Git repository, its previews need a branch instead of a tag",
+		});
+	}
+};
+
+export const upsertPreviewDeployment = async ({
+	applicationId,
+	branch,
+	tag: imageTag,
+}: z.infer<typeof apiCreatePreviewDeployment>) => {
+	const application = await findApplicationById(applicationId);
+	assertPreviewSource(application.sourceType, { branch, imageTag });
+
+	// A pull request from a fork can use the same branch name, so those never match.
+	const existing = await db.query.previewDeployments.findFirst({
+		where: and(
+			eq(previewDeployments.applicationId, applicationId),
+			branch ? eq(previewDeployments.branch, branch) : undefined,
+			imageTag ? eq(previewDeployments.imageTag, imageTag) : undefined,
+			isNull(previewDeployments.pullRequestId),
+		),
+		with: { domain: true },
+	});
+	if (existing) {
+		// The row exists before its domain does, so until then the first request is still creating it.
+		if (!existing.domain) throw previewBeingCreated();
+		return existing;
+	}
+
+	return createPreviewDeployment({ applicationId, branch, imageTag });
+};
 export const applyPreviewForwardAuth = async (
 	previewApp: Awaited<ReturnType<typeof findApplicationById>>,
 	domainId: string,
@@ -373,16 +503,6 @@ export const applyPreviewForwardAuth = async (
 	if (!enabled) {
 		await removeForwardAuthMiddleware(previewApp, domain.uniqueConfigKey);
 	}
-};
-
-export const findPreviewDeploymentsByPullRequestId = async (
-	pullRequestId: string,
-) => {
-	const previewDeploymentResult = await db.query.previewDeployments.findMany({
-		where: eq(previewDeployments.pullRequestId, pullRequestId),
-	});
-
-	return previewDeploymentResult;
 };
 
 export const findPreviewDeploymentsByPullRequestIdForGithub = async (
@@ -603,7 +723,10 @@ const generateWildcardDomain = async (
 	executor: DbExecutor = db,
 ): Promise<string> => {
 	if (!baseDomain.startsWith("*.")) {
-		throw new Error('The base domain must start with "*."');
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: 'The preview wildcard domain must start with "*."',
+		});
 	}
 	const hash = `${appName}`;
 	if (baseDomain.includes("sslip.io")) {

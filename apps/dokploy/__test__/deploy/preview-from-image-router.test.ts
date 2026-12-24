@@ -25,6 +25,8 @@ vi.mock("@/server/queues/concurrency", () => ({
 
 vi.mock("@dokploy/server/services/permission", () => ({
 	checkServicePermissionAndAccess: mocks.checkServicePermissionAndAccess,
+	getDomainRestriction: vi.fn(async () => null),
+	previewViolation: vi.fn(() => null),
 }));
 
 vi.mock("@dokploy/server/index", () => ({
@@ -38,6 +40,7 @@ vi.mock("@dokploy/server/index", () => ({
 	getDomainHost: (domain: { https: boolean; host: string }) =>
 		`${domain.https ? "https" : "http"}://${domain.host}`,
 	removePreviewDeployment: mocks.removePreviewDeployment,
+	upsertPreviewDeployment: vi.fn(),
 	upsertPreviewDeploymentFromImage: mocks.upsertPreviewDeploymentFromImage,
 }));
 

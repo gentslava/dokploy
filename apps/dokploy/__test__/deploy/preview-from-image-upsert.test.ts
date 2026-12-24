@@ -72,6 +72,13 @@ const fake = vi.hoisted(() => {
 	const onTransaction = <T>(run: () => Promise<T>) => run();
 
 	const executor = (via: <T>(run: () => Promise<T>) => Promise<T>) => ({
+		select: () => ({
+			from: () => ({
+				where: () => ({
+					for: () => via(async () => []),
+				}),
+			}),
+		}),
 		query: {
 			previewDeployments: {
 				findFirst: ({ where }: { where: Where }) =>
@@ -95,8 +102,8 @@ const fake = vi.hoisted(() => {
 			},
 		},
 		insert: () => ({
-			values: (values: Row) => ({
-				returning: () =>
+			values: (values: Row) => {
+				const returning = () =>
 					via(async () => {
 						await tick();
 						state.beforeInsert?.();
@@ -125,8 +132,12 @@ const fake = vi.hoisted(() => {
 						};
 						state.previews.push(row);
 						return [row];
-					}),
-			}),
+					});
+				return {
+					returning,
+					onConflictDoNothing: () => ({ returning }),
+				};
+			},
 		}),
 		update: () => ({
 			set: (values: Row) => ({
@@ -250,6 +261,7 @@ vi.mock("@dokploy/server/utils/traefik/domain", () => ({
 }));
 
 vi.mock("@dokploy/server/services/github", () => ({
+	commentPreviewStatus: vi.fn(async () => undefined),
 	findGithubById: vi.fn(),
 	getIssueComment: vi.fn(),
 }));
@@ -554,7 +566,6 @@ describe("database connections", () => {
 			pullRequestNumber: "9",
 			pullRequestTitle: "Feature",
 			pullRequestURL: "",
-			dockerImage: PREVIEW_IMAGE,
 		});
 
 		expect(fake.state.previews[0]).toMatchObject({

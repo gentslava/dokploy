@@ -8,7 +8,7 @@ import {
 	projects,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { z } from "zod";
 import { trackDeploymentResult } from "../utils/tracking/posthog";
@@ -120,7 +120,7 @@ export async function beginPromotion(
 			where: and(
 				eq(deployments.applicationId, applicationId),
 				eq(deployments.status, "done"),
-				eq(deployments.isPreviewDeployment, false),
+				isNull(deployments.previewDeploymentId),
 				sql`${deployments.finishedAt} >= ${job.acceptedAt}`,
 				sql`xmin::text = ${snapshotVersion}`,
 			),
@@ -181,7 +181,7 @@ export async function promoteImage(
 					eq(deployments.deploymentId, job.deploymentId),
 					eq(deployments.applicationId, applicationId),
 					eq(deployments.status, "running"),
-					eq(deployments.isPreviewDeployment, false),
+					isNull(deployments.previewDeploymentId),
 					eq(deployments.description, description),
 					sql`${deployments.startedAt} is not null`,
 				),

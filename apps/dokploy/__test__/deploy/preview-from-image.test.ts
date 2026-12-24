@@ -2,23 +2,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@dokploy/server/db", () => {
 	const chain: any = {
+		from: vi.fn(() => chain),
+		for: vi.fn().mockResolvedValue([{ id: "preview-1" }]),
 		set: vi.fn(() => chain),
 		values: vi.fn(() => chain),
 		where: vi.fn(() => chain),
 		returning: vi.fn().mockResolvedValue([{ deploymentId: "dep-1" }]),
 	};
-	return {
-		db: {
-			insert: vi.fn(() => chain),
-			update: vi.fn(() => chain),
-			delete: vi.fn(() => chain),
-			query: {
-				applications: { findFirst: vi.fn() },
-				previewDeployments: { findFirst: vi.fn() },
-				deployments: { findMany: vi.fn().mockResolvedValue([]) },
-			},
+	const db = {
+		transaction: vi.fn(async (run) => run(db)),
+		select: vi.fn(() => chain),
+		insert: vi.fn(() => chain),
+		update: vi.fn(() => chain),
+		delete: vi.fn(() => chain),
+		query: {
+			applications: { findFirst: vi.fn() },
+			previewDeployments: { findFirst: vi.fn() },
+			deployments: { findMany: vi.fn().mockResolvedValue([]) },
 		},
 	};
+	return { db };
 });
 
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
@@ -32,11 +35,7 @@ vi.mock("@dokploy/server/services/server", () => ({
 }));
 
 vi.mock("@dokploy/server/services/github", () => ({
-	issueCommentExists: vi.fn().mockResolvedValue(true),
-	createPreviewDeploymentComment: vi.fn(),
-	getIssueComment: vi.fn().mockReturnValue(""),
-	updateIssueComment: vi.fn(async () => undefined),
-	findGithubById: vi.fn(),
+	commentPreviewStatus: vi.fn(async () => undefined),
 }));
 
 vi.mock("@dokploy/server/utils/providers/github", async () => {
@@ -65,10 +64,7 @@ import {
 	deployPreviewApplication,
 	rebuildPreviewApplication,
 } from "@dokploy/server/services/application";
-import {
-	issueCommentExists,
-	updateIssueComment,
-} from "@dokploy/server/services/github";
+import { commentPreviewStatus } from "@dokploy/server/services/github";
 import { mechanizeDockerContainer } from "@dokploy/server/utils/builders";
 import {
 	execAsync,
@@ -97,6 +93,8 @@ const mockApplication = (overrides: Record<string, unknown> = {}) => ({
 	buildRegistry: null,
 	rollbackRegistry: null,
 	rollbackActive: false,
+	mounts: [],
+	previewIsolatedVolumes: false,
 	previewEnv: "API_URL=https://staging.example.com",
 	previewBuildArgs: "",
 	previewBuildSecrets: "",
@@ -193,13 +191,14 @@ describe.each(runners)("%s of a preview built from an image", (_, run) => {
 		expect(previewStatuses()).toContain("done");
 	});
 
-	it("does not call GitHub when the application has no GitHub provider", async () => {
+	it("passes through to commentPreviewStatus without githubId when none is linked", async () => {
 		setup();
 
 		await runPreview();
 
-		expect(issueCommentExists).not.toHaveBeenCalled();
-		expect(updateIssueComment).not.toHaveBeenCalled();
+		expect(vi.mocked(commentPreviewStatus).mock.calls[0]?.[0]).toMatchObject({
+			githubId: null,
+		});
 	});
 
 	it("comments on the pull request when a GitHub provider is linked", async () => {
@@ -207,14 +206,18 @@ describe.each(runners)("%s of a preview built from an image", (_, run) => {
 
 		await runPreview();
 
-		expect(issueCommentExists).toHaveBeenCalled();
-		expect(vi.mocked(updateIssueComment).mock.calls.at(-1)?.[0]).toMatchObject({
-			githubId: "gh-1",
-			issue_number: "7",
-		});
+		expect(
+			vi.mocked(commentPreviewStatus).mock.calls.at(-1)?.[0],
+		).toMatchObject({ githubId: "gh-1" });
+		expect(
+			vi.mocked(commentPreviewStatus).mock.calls.at(-1)?.[1],
+		).toMatchObject({ pullRequestNumber: "7" });
+		expect(vi.mocked(commentPreviewStatus).mock.calls.at(-1)?.[2]).toBe(
+			"success",
+		);
 	});
 
-	it("marks the preview as failed without GitHub when the pull fails", async () => {
+	it("marks the preview as failed when the pull fails", async () => {
 		setup();
 		vi.mocked(execAsyncRemote).mockImplementation(async (_, command) => {
 			if (command.includes("docker pull")) {
@@ -226,7 +229,9 @@ describe.each(runners)("%s of a preview built from an image", (_, run) => {
 		await expect(runPreview()).rejects.toThrow("pull access denied");
 
 		expect(previewStatuses()).toContain("error");
-		expect(updateIssueComment).not.toHaveBeenCalled();
+		expect(vi.mocked(commentPreviewStatus).mock.calls.at(-1)?.[2]).toBe(
+			"error",
+		);
 		expect(mechanizeDockerContainer).not.toHaveBeenCalled();
 	});
 
@@ -237,7 +242,7 @@ describe.each(runners)("%s of a preview built from an image", (_, run) => {
 			dockerImage: null,
 		} as any);
 
-		await expect(runPreview()).rejects.toThrow("Docker image not found");
+		await expect(runPreview()).rejects.toThrow(/tag instead of a branch/);
 
 		expect(mechanizeDockerContainer).not.toHaveBeenCalled();
 	});

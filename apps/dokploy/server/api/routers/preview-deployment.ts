@@ -6,13 +6,19 @@ import {
 	getDomainHost,
 	IS_CLOUD,
 	removePreviewDeployment,
+	upsertPreviewDeployment,
 	upsertPreviewDeploymentFromImage,
 } from "@dokploy/server";
-import { checkServicePermissionAndAccess } from "@dokploy/server/services/permission";
+import {
+	checkServicePermissionAndAccess,
+	getDomainRestriction,
+	previewViolation,
+} from "@dokploy/server/services/permission";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { audit } from "@/server/api/utils/audit";
 import {
+	apiCreatePreviewDeployment,
 	apiDeployPreviewFromImage,
 	apiFindAllByApplication,
 	apiFindPreviewByPullRequest,
@@ -22,10 +28,45 @@ import {
 	cleanQueuesByPreviewDeployment,
 	myQueue,
 } from "@/server/queues/queueSetup";
+import { queuePreviewDeployment } from "@/server/services/preview-deployment";
 import { deploy } from "@/server/utils/deploy";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 export const previewDeploymentRouter = createTRPCRouter({
+	create: protectedProcedure
+		.input(apiCreatePreviewDeployment)
+		.mutation(async ({ input, ctx }) => {
+			await checkServicePermissionAndAccess(ctx, input.applicationId, {
+				deployment: ["create"],
+			});
+			const restriction = await getDomainRestriction(ctx);
+			if (restriction) {
+				const application = await findApplicationById(input.applicationId);
+				const message = previewViolation(restriction, {
+					active: true,
+					wildcard: application.previewWildcard,
+					https: application.previewHttps,
+					path: application.previewPath,
+				});
+				if (message) throw new TRPCError({ code: "FORBIDDEN", message });
+			}
+
+			const preview = await upsertPreviewDeployment(input);
+			await queuePreviewDeployment(preview.previewDeploymentId, {
+				type: "deploy",
+				titleLog: "Preview Deployment",
+			});
+			await audit(ctx, {
+				action: "create",
+				resourceType: "previewDeployment",
+				resourceId: preview.previewDeploymentId,
+			});
+			return {
+				previewDeploymentId: preview.previewDeploymentId,
+				url: preview.domain && getDomainHost(preview.domain),
+			};
+		}),
+
 	all: protectedProcedure
 		.input(apiFindAllByApplication)
 		.query(async ({ input, ctx }) => {
@@ -69,6 +110,29 @@ export const previewDeploymentRouter = createTRPCRouter({
 			return true;
 		}),
 
+	deploy: protectedProcedure
+		.input(z.object({ previewDeploymentId: z.string() }))
+		.mutation(async ({ input, ctx }) => {
+			const previewDeployment = await findPreviewDeploymentById(
+				input.previewDeploymentId,
+			);
+			await checkServicePermissionAndAccess(
+				ctx,
+				previewDeployment.applicationId,
+				{ deployment: ["create"] },
+			);
+			await queuePreviewDeployment(input.previewDeploymentId, {
+				type: "deploy",
+				titleLog: "Preview Deployment",
+			});
+			await audit(ctx, {
+				action: "deploy",
+				resourceType: "previewDeployment",
+				resourceId: input.previewDeploymentId,
+			});
+			return true;
+		}),
+
 	redeploy: protectedProcedure
 		.input(
 			z.object({
@@ -86,39 +150,11 @@ export const previewDeploymentRouter = createTRPCRouter({
 				previewDeployment.applicationId,
 				{ deployment: ["create"] },
 			);
-			const application = await findApplicationById(
-				previewDeployment.applicationId,
-			);
-			const jobData: DeploymentJob = {
-				applicationId: previewDeployment.applicationId,
+			await queuePreviewDeployment(input.previewDeploymentId, {
+				type: "redeploy",
 				titleLog: input.title || "Rebuild Preview Deployment",
 				descriptionLog: input.description || "",
-				type: "redeploy",
-				applicationType: "application-preview",
-				previewDeploymentId: input.previewDeploymentId,
-				server: !!application.serverId,
-				serverId: application.serverId ?? undefined,
-			};
-
-			if (IS_CLOUD && application.serverId) {
-				deploy(jobData).catch((error) => {
-					console.error("Background deployment failed:", error);
-				});
-				await audit(ctx, {
-					action: "redeploy",
-					resourceType: "previewDeployment",
-					resourceId: input.previewDeploymentId,
-				});
-				return true;
-			}
-			await myQueue.add(
-				"deployments",
-				{ ...jobData },
-				{
-					removeOnComplete: true,
-					removeOnFail: true,
-				},
-			);
+			});
 			await audit(ctx, {
 				action: "redeploy",
 				resourceType: "previewDeployment",

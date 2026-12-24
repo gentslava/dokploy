@@ -1,8 +1,10 @@
-import { isNotNull, relations } from "drizzle-orm";
+import { isNotNull, relations, sql } from "drizzle-orm";
 import { pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { nanoid } from "nanoid";
 import { z } from "zod";
+import { VALID_BRANCH_REGEX } from "../../utils/git-branch-validation";
+import { VALID_IMAGE_TAG_REGEX } from "../../utils/image-tag";
 import { applications } from "./application";
 import { deployments } from "./deployment";
 import { domains } from "./domain";
@@ -19,12 +21,13 @@ export const previewDeployments = pgTable(
 			.notNull()
 			.primaryKey()
 			.$defaultFn(() => nanoid()),
-		branch: text("branch").notNull(),
-		pullRequestId: text("pullRequestId").notNull(),
-		pullRequestNumber: text("pullRequestNumber").notNull(),
-		pullRequestURL: text("pullRequestURL").notNull(),
-		pullRequestTitle: text("pullRequestTitle").notNull(),
-		pullRequestCommentId: text("pullRequestCommentId").notNull(),
+		branch: text("branch"),
+		imageTag: text("imageTag"),
+		pullRequestId: text("pullRequestId"),
+		pullRequestNumber: text("pullRequestNumber"),
+		pullRequestURL: text("pullRequestURL"),
+		pullRequestTitle: text("pullRequestTitle"),
+		pullRequestCommentId: text("pullRequestCommentId"),
 		previewStatus: applicationStatus("previewStatus").notNull().default("idle"),
 		appName: text("appName")
 			.notNull()
@@ -42,13 +45,19 @@ export const previewDeployments = pgTable(
 		createdAt: text("createdAt")
 			.notNull()
 			.$defaultFn(() => new Date().toISOString()),
-		expiresAt: text("expiresAt"),
 	},
-	(table) => [
+	(t) => [
 		// Only image previews: GitHub previews may already have duplicates per pull request.
 		uniqueIndex(PREVIEW_PULL_REQUEST_IMAGE_INDEX)
-			.on(table.applicationId, table.pullRequestNumber)
-			.where(isNotNull(table.dockerImage)),
+			.on(t.applicationId, t.pullRequestNumber)
+			.where(isNotNull(t.dockerImage)),
+		uniqueIndex("preview_deployments_branch_unique")
+			.on(t.applicationId, t.branch)
+			.where(sql`${t.pullRequestId} is null`),
+		uniqueIndex("preview_deployments_image_tag_unique").on(
+			t.applicationId,
+			t.imageTag,
+		),
 	],
 );
 
@@ -73,13 +82,16 @@ export const createSchema = createInsertSchema(previewDeployments, {
 
 export const apiCreatePreviewDeployment = z.object({
 	applicationId: z.string().min(1),
-	domainId: z.string().optional(),
-	branch: z.string().min(1),
-	pullRequestId: z.string().min(1),
-	pullRequestNumber: z.string().min(1),
-	pullRequestURL: z.string().min(1),
-	pullRequestTitle: z.string().min(1),
-	dockerImage: z.string().nullish(),
+	branch: z
+		.string()
+		.regex(VALID_BRANCH_REGEX, "Invalid branch name")
+		.optional()
+		.describe("Branch to deploy, for applications connected to a repository"),
+	tag: z
+		.string()
+		.regex(VALID_IMAGE_TAG_REGEX, "Invalid image tag")
+		.optional()
+		.describe("Image tag to deploy, for applications that use a Docker image"),
 });
 
 export const apiDeployPreviewFromImage = z.object({
