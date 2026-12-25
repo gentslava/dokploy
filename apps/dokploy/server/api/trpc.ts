@@ -7,7 +7,7 @@
  * need to use are documented accordingly near the end.
  */
 
-import { IS_CLOUD } from "@dokploy/server/constants";
+import { IS_CLOUD, IS_DEMO } from "@dokploy/server/constants";
 // import { getServerAuthSession } from "@/server/auth";
 import { db } from "@dokploy/server/db";
 import { hasValidLicense, isInstanceOwner } from "@dokploy/server/index";
@@ -29,6 +29,7 @@ import {
 	checkPermission,
 	resolvePermissions,
 } from "@dokploy/server/services/permission";
+import { takeAuditSnapshot } from "@dokploy/server/services/proprietary/audit-changes";
 import {
 	isSensitiveActionAllowed,
 	SENSITIVE_VERIFICATION_REQUIRED,
@@ -45,8 +46,16 @@ import type { Session, User } from "better-auth";
 import { nanoid } from "nanoid";
 import superjson from "superjson";
 import { ZodError } from "zod";
+import { DEMO_HIDDEN_MESSAGE, DEMO_READ_ONLY_MESSAGE } from "@/lib/demo";
 import { hasPlanAccess } from "@/server/utils/billing";
 import { shouldAuditProcedure } from "./utils/audit";
+import { auditDeniedProcedure } from "./utils/audit-denied";
+import {
+	hideServerDetails,
+	isHiddenInDemo,
+	maskContainerEnv,
+	maskToken,
+} from "./utils/demo-privacy";
 import { isAllowedForOAuthClient } from "./utils/oauth-access";
 
 type Resource = keyof typeof statements;
@@ -178,14 +187,75 @@ const t = initTRPC
  */
 export const createTRPCRouter = t.router;
 
-const auditedProcedure = t.procedure.use(
+const DEMO_ALLOWED_MUTATIONS = new Set(["settings.getUpdateData"]);
+
+const readOnlyDemoProcedure = t.procedure.use(
+	async ({ path, type, getRawInput, next }) => {
+		if (!IS_DEMO) return next();
+		if (type !== "query" && !DEMO_ALLOWED_MUTATIONS.has(path)) {
+			throw new TRPCError({
+				code: "FORBIDDEN",
+				message: DEMO_READ_ONLY_MESSAGE,
+			});
+		}
+		if (isHiddenInDemo(path, await getRawInput())) {
+			throw new TRPCError({
+				code: "FORBIDDEN",
+				message: DEMO_HIDDEN_MESSAGE,
+			});
+		}
+		const result = await next();
+		if (!result.ok) {
+			result.error.message = await hideServerDetails(result.error.message);
+			return result;
+		}
+		return {
+			...result,
+			data: await hideServerDetails(
+				maskContainerEnv(path, maskToken(path, result.data)),
+			),
+		};
+	},
+);
+
+const auditedProcedure = readOnlyDemoProcedure.use(
 	async ({ ctx, path, type, getRawInput, next }) => {
-		if (!isAuditStreamEnabled()) return next();
 		const auditRequestId = nanoid();
 		const startedAt = Date.now();
-		const result = await next({ ctx: { auditRequestId } });
+		const auditSnapshot =
+			ctx.user && type === "mutation"
+				? await takeAuditSnapshot(path, getRawInput, {
+						userId: ctx.user.id,
+						organizationId: ctx.session?.activeOrganizationId ?? "",
+					})
+				: undefined;
+		const result = await next({
+			ctx: { auditRequestId, auditPath: path, auditSnapshot },
+		});
 		const errorCode = result.ok ? undefined : result.error.code;
-		if (shouldAuditProcedure(path, type, errorCode)) {
+
+		if (
+			!result.ok &&
+			type === "mutation" &&
+			(errorCode === "FORBIDDEN" || errorCode === "UNAUTHORIZED") &&
+			result.error.message !== SENSITIVE_VERIFICATION_REQUIRED &&
+			ctx.user &&
+			ctx.session?.activeOrganizationId
+		) {
+			await auditDeniedProcedure(
+				{
+					user: ctx.user,
+					session: ctx.session,
+					req: ctx.req,
+					auditRequestId,
+					auditSnapshot,
+				},
+				path,
+				result.error.message,
+			);
+		}
+
+		if (isAuditStreamEnabled() && shouldAuditProcedure(path, type, errorCode)) {
 			// The procedure already ran; a logging failure must not turn it into a 500.
 			try {
 				const input = await getRawInput().catch(() => undefined);
