@@ -61,7 +61,7 @@ export async function resolveServicePath(
 				return { href: null, label: "Application" };
 			}
 			return {
-				href: `/project/${app.environment.project.projectId}?environmentId=${app.environment.environmentId}&service=${app.applicationId}`,
+				href: `/project/${app.environment.project.projectId}?environmentId=${app.environment.environmentId}&service=${app.applicationId}&tab=deployments`,
 				label: "Application",
 			};
 		}
@@ -71,7 +71,7 @@ export async function resolveServicePath(
 				return { href: null, label: "Compose" };
 			}
 			return {
-				href: `/project/${comp.environment.project.projectId}?environmentId=${comp.environment.environmentId}&service=${comp.composeId}`,
+				href: `/project/${comp.environment.project.projectId}?environmentId=${comp.environment.environmentId}&service=${comp.composeId}&tab=deployments`,
 				label: "Compose",
 			};
 		}
@@ -945,6 +945,7 @@ async function getComposeIdsInOrg(
 export const findAllDeploymentsCentralized = async (
 	orgId: string,
 	accessedServices: string[] | null,
+	limit?: number,
 ) => {
 	if (accessedServices !== null && accessedServices.length === 0) {
 		return [];
@@ -973,6 +974,7 @@ export const findAllDeploymentsCentralized = async (
 	return db.query.deployments.findMany({
 		where: whereClause,
 		orderBy: desc(deployments.createdAt),
+		limit,
 		with: centralizedDeploymentsWith,
 	});
 };

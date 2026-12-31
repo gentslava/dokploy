@@ -1625,6 +1625,13 @@
       "when": 1798194426675,
       "tag": "0231_vault_onepassword",
       "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1798629392513,
+      "tag": "0232_project_icon",
+      "breakpoints": true
     }
   ]
 }

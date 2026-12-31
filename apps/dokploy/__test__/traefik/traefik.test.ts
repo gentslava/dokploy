@@ -75,6 +75,7 @@ const baseApp: ApplicationNested = {
 		description: "",
 		projectId: "",
 		project: {
+			icon: null,
 			env: "",
 			organizationId: "",
 			assignedTo: null,
